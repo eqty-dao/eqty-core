@@ -8,7 +8,9 @@ import { compareBytes, isBinary } from "../utils/bytes"
 import { IBinary, IEventChainJSON, IEventJSON, VerifyFn } from "../types"
 import { BASE_CHAIN_ID } from "../constants"
 
-export const EVENT_CHAIN_V3 = 0x42;
+import { EVENT_CHAIN_V3 } from "../types/events";
+
+export { EVENT_CHAIN_V3 } from "../types/events";
 const DERIVED_ID_V2 = 0x52;
 
 export default class EventChain {
@@ -58,8 +60,7 @@ export default class EventChain {
 
   private addEvent(event: Event): void {
     if (!event.previous) event.previous = this.latestHash;
-    event.networkId = this.networkId;
-    (event as any).version = this.version;
+    event.bindNetwork(this.networkId);
 
     this.assertEventFits(event);
     this.events.push(event);
@@ -148,6 +149,8 @@ export default class EventChain {
         throw new Error(`${desc} is not signed`);
       }
 
+      event.bindNetwork(this.networkId);
+      if (event.verifyPayload() === false) throw new Error(`Invalid payload of event ${event.hash.hex}`);
       if (!event.verifyHash()) throw new Error(`Invalid hash of event ${event.hash.hex}`);
       if (!(await event.verifySignature(verifyFn)))
         throw new Error(`Invalid signature of event ${event.hash.hex}`);
@@ -259,16 +262,20 @@ export default class EventChain {
 
     if (data.events.length === 0) return chain;
 
+    let start = 0;
     if ('state' in data.events[0]) {
-      const partial = data.events.shift() as { hash: string; state: string };
+      start = 1;
+      const partial = data.events[0];
       chain.partial = {
         hash: Binary.fromHex(partial.hash),
         state: Binary.fromHex(partial.state),
       };
     }
 
-    for (const eventData of (data.events ?? []) as IEventJSON[]) {
-      chain.events.push(Event.from(eventData));
+    for (const eventData of data.events.slice(start) as IEventJSON[]) {
+      const event = Event.from(eventData);
+      event.bindNetwork(chain.networkId);
+      chain.events.push(event);
     }
 
     return chain;
@@ -323,6 +330,7 @@ export default class EventChain {
     const chain = new EventChain(chainId);
 
     if (partial) chain.partial = partial;
+    for (const event of events) event.bindNetwork(chain.networkId);
     chain.events = events;
 
     return chain;
