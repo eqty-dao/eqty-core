@@ -50,6 +50,7 @@ describe("V4 events", () => {
     const decoded = Event.from(first);
     expect(await decoded.verifySignature(async (address, domain, types, value, signature) => {
       expect(value.transfer).toBeUndefined();
+      expect(value.data["@context"]).toBe("execute_msg.json");
       expect(value.data.transfer.recipient).toBe(recipient);
       const eventDataType = types.Event.find(({ name }) => name === "data")!.type;
       const transferType = types[eventDataType].find(({ name }) => name === "transfer")!.type;
@@ -61,6 +62,33 @@ describe("V4 events", () => {
     })).toBe(true);
     const { dataHash, payloadBytes, ...fields } = first;
     expect(await Event.from({ ...fields, data: { ...original, extra: 1 } }).verifySignature(verify)).toBe(false);
+  });
+
+  it("keeps printable ASCII field names and escapes struct delimiters", async () => {
+    const readable = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index))
+      .filter((character) => !"(),".includes(character))
+      .join("");
+    const original = {
+      [readable]: "literal",
+      "item,count": 1,
+      "item(label)": 2,
+      "_eqty_6974656d2c636f756e74": 3,
+      "café": 4,
+    };
+    const decoded = Event.from(await sign(new Event(original)));
+
+    expect(decoded.parsedData).toEqual(original);
+    expect(await decoded.verifySignature(async (address, domain, types, value, signature) => {
+      expect(value.data[readable]).toBe("literal");
+      expect(value.data).not.toHaveProperty("item,count");
+      expect(value.data).not.toHaveProperty("item(label)");
+      expect(Object.keys(value.data)).toHaveLength(Object.keys(original).length);
+      expect(await verify(address, domain, types, value, signature)).toBe(true);
+      return viemVerifyTypedData({
+        domain, types, primaryType: "Event", message: value,
+        address: address as `0x${string}`, signature: signature as `0x${string}`,
+      });
+    })).toBe(true);
   });
 
   it.each([false, 0, [], {}, ""])("signs a falsy or empty JSON payload (%j)", async (value) => {
