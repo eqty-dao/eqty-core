@@ -25,7 +25,8 @@ function checkUnicode(value: string): void {
 
 function fieldName(key: string): string {
   checkUnicode(key);
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !key.startsWith(escapedPrefix)
+  // EIP-712 uses these delimiters to serialize the struct definition.
+  if (/^[ -~]+$/.test(key) && !/[(),]/.test(key) && !key.startsWith(escapedPrefix)
     && !reservedFieldNames.has(key)) {
     return key;
   }
