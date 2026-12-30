@@ -8,11 +8,19 @@ import {
   ISigner,
   VerifyFn,
 } from "../types";
-import EventChain, { EVENT_CHAIN_V3 } from "./EventChain";
-import { isBinary } from "../utils/bytes"
+import EventChain from "./EventChain";
+import { isBinary } from "../utils/bytes";
+import { EVENT_CHAIN_V3, EVENT_V4, EventJSONValue, IEventSignOptions, ITypedEventJSON, SignedEventPayload } from "../types/events";
+import { deriveTypedEventData, parseTypedJSON, UnsupportedTypedData } from "./typedEventData";
+
+// A valid legacy encoding has ASCII '0' at byte 32 (the start of the signer address).
+const V4_BINARY_PREFIX = new Binary("EQTY Event V4".padEnd(32, " ") + "\n");
+const hasOwn = (value: object, key: string) => Object.prototype.hasOwnProperty.call(value, key);
+const isHash = (value: unknown): value is string => typeof value === "string" && /^0x[0-9a-f]{64}$/i.test(value);
 
 export default class Event {
-  private version = EVENT_CHAIN_V3;
+  private version: number = EVENT_CHAIN_V3;
+  private signedDataHash?: string;
 
   /** EVM chain id */
   networkId = 0;
@@ -42,7 +50,7 @@ export default class Event {
   readonly attachments: IEventAttachment[] = [];
 
   constructor(
-    data: IEventData | string | Uint8Array,
+    data: IEventData | EventJSONValue | Uint8Array,
     mediaType?: string,
     previous?: string | Uint8Array
   ) {
@@ -62,7 +70,7 @@ export default class Event {
   private _setData<
     T extends { mediaType?: string; data?: IBinary; name?: string },
   >(
-    data: IEventData | string | Uint8Array,
+    data: IEventData | EventJSONValue | Uint8Array,
     mediaType?: string,
     target: T = this as unknown as T
   ): { mediaType: string; data: IBinary } & T {
@@ -84,10 +92,51 @@ export default class Event {
   }
 
   get hash(): IBinary {
-    return this._hash ?? new Binary(this.toBinary()).hash();
+    return this._hash ?? this.computeHash();
+  }
+
+  private computeHash(): IBinary {
+    if (this.version === EVENT_V4) {
+      // The signed commitment defines the event ID. Payload availability, signatures,
+      // and attachments do not affect the ID or subsequent chain links.
+      return Binary.concat(V4_BINARY_PREFIX, new Binary(JSON.stringify(this.v4Body()))).hash();
+    }
+    return new Binary(this.toBinary()).hash();
+  }
+
+  bindNetwork(networkId: number): void {
+    if (this.version === EVENT_V4 && this.networkId !== networkId) {
+      throw new Error("Event network does not match the chain");
+    }
+    this.networkId = networkId;
+  }
+
+  private v4Payload(): SignedEventPayload {
+    if (this.signedDataHash !== undefined) return { dataHash: this.signedDataHash };
+    return { data: deriveTypedEventData(parseTypedJSON(this.data)).data };
+  }
+
+  private v4Body() {
+    return {
+      version: EVENT_V4,
+      networkId: this.networkId,
+      mediaType: this.mediaType,
+      previous: this.previous?.hex,
+      signerAddress: this.signerAddress,
+      timestamp: this.timestamp,
+      ...this.v4Payload(),
+    };
+  }
+
+  verifyPayload(): boolean | undefined {
+    if (this.data === undefined) return undefined;
+    return this.signedDataHash === undefined || new Binary(this.data).hash().hex === this.signedDataHash;
   }
 
   toBinary(): Uint8Array {
+    if (this.version === EVENT_V4) {
+      return Binary.concat(V4_BINARY_PREFIX, new Binary(JSON.stringify(this.toJSON())));
+    }
     if (typeof this.data == "undefined")
       throw new Error("Event cannot be converted to binary: data unknown");
     if (!this.signerAddress)
@@ -135,42 +184,55 @@ export default class Event {
     );
   }
 
-  private getSignData(): ISignData {
-    if (this.version !== EVENT_CHAIN_V3) {
+  private getSignData(payload = this.version === EVENT_V4 ? this.v4Payload() : undefined): ISignData {
+    if (!payload && this.version !== EVENT_CHAIN_V3) {
       throw new Error(`version ${this.version} not supported`);
     }
-
     if (!this.previous) throw new Error("previous is required");
     if (!this.signerAddress) throw new Error("signer address is required");
     if (!this.timestamp) throw new Error("timestamp is required");
 
-    const domain = {
-      name: "EqtyEvent",
-      version: String(this.version),
-      chainId: this.networkId,
-    };
-
-    const types = {
+    const version = payload ? EVENT_V4 : EVENT_CHAIN_V3;
+    const domain = { name: "EqtyEvent", version: String(version), chainId: this.networkId };
+    const types: ISignData["types"] = {
       Event: [
         { name: "version", type: "uint256" },
         { name: "previous", type: "bytes32" },
         { name: "signer", type: "address" },
         { name: "timestamp", type: "uint256" },
         { name: "mediaType", type: "string" },
-        { name: "dataHash", type: "bytes32" },
       ],
     };
-
-    const value = {
-      version: this.version,
-      previous: this.previous!.hex,
-      signer: this.signerAddress!,
-      timestamp: this.timestamp!,
+    const value: ISignData["value"] = {
+      version,
+      previous: this.previous.hex,
+      signer: this.signerAddress,
+      timestamp: this.timestamp,
       mediaType: this.mediaType,
-      dataHash: new Binary(this.data).hash().hex,
     };
 
+    if (payload && hasOwn(payload, "data")) {
+      const typed = deriveTypedEventData(payload.data!);
+      types.Event.push({ name: "data", type: typed.type });
+      Object.assign(types, typed.types);
+      value.data = typed.value;
+    } else {
+      types.Event.push({ name: "dataHash", type: "bytes32" });
+      value.dataHash = payload?.dataHash ?? new Binary(this.data).hash().hex;
+    }
+
     return { domain, types, value };
+  }
+
+  private preparePayload(data: IBinary, options: IEventSignOptions): SignedEventPayload {
+    if (options.payload !== "hash" && this.mediaType === "application/json") {
+      try {
+        return { data: deriveTypedEventData(parseTypedJSON(data), true).data };
+      } catch (error) {
+        if (!(error instanceof UnsupportedTypedData || error instanceof SyntaxError)) throw error;
+      }
+    }
+    return { dataHash: new Binary(data).hash().hex };
   }
 
   async verifySignature(verify: VerifyFn): Promise<boolean> {
@@ -186,21 +248,28 @@ export default class Event {
 
   verifyHash(): boolean {
     try {
-      const computedHash = new Binary(this.toBinary()).hash();
+      const computedHash = this.computeHash();
       return this.hash.toString() === computedHash.toString();
     } catch {
       return false;
     }
   }
 
-  async signWith(signer: ISigner): Promise<void> {
+  async signWith(signer: ISigner, options: IEventSignOptions = {}): Promise<void> {
     if (!this.timestamp) this.timestamp = Date.now();
     if (!this.signerAddress) this.signerAddress = await signer.getAddress();
 
-    const { domain, types, value } = this.getSignData();
+    const data = this.data === undefined ? undefined : new Binary(this.data);
+    const payload = data === undefined ? this.v4Payload() : this.preparePayload(data, options);
+    const { domain, types, value } = this.getSignData(payload);
 
     const signature = await signer.signTypedData(domain, types, value);
     this.signature = Binary.fromHex(signature);
+    this.version = EVENT_V4;
+    this.signedDataHash = payload.dataHash;
+    this._hash = undefined;
+    if (hasOwn(payload, "data")) this.data = new Binary(JSON.stringify(payload.data));
+    else if (data !== undefined) this.data = data;
   }
 
   addTo(chain: EventChain): this {
@@ -213,6 +282,7 @@ export default class Event {
   }
 
   get parsedData() {
+    if (this.data === undefined) throw new Error("Event payload bytes are unavailable");
     if (this.mediaType === "application/json") {
       try {
         return JSON.parse(this.data.toString());
@@ -222,13 +292,7 @@ export default class Event {
   }
 
   toJSON(): IEventJSON {
-    return {
-      version: this.version,
-      mediaType: this.mediaType,
-      data: this.data.base64,
-      timestamp: this.timestamp,
-      previous: this.previous?.hex,
-      signerAddress: this.signerAddress,
+    const metadata = {
       signature: this.signature?.hex,
       hash: this.hash.hex,
       attachments: this.attachments.map((att) => ({
@@ -236,6 +300,23 @@ export default class Event {
         mediaType: att.mediaType,
         data: att.data.base64,
       })),
+    };
+    if (this.version === EVENT_V4) {
+      const payloadBytes = this.signedDataHash === undefined ? undefined : this.data?.base64;
+      return {
+        ...this.v4Body(),
+        ...metadata,
+        ...(payloadBytes === undefined ? {} : { payloadBytes }),
+      } as ITypedEventJSON;
+    }
+    return {
+      version: EVENT_CHAIN_V3,
+      mediaType: this.mediaType,
+      data: this.data.base64,
+      timestamp: this.timestamp,
+      previous: this.previous?.hex,
+      signerAddress: this.signerAddress,
+      ...metadata,
     };
   }
 
@@ -245,6 +326,11 @@ export default class Event {
 
   private static fromBinary(data: Uint8Array): Event {
     const bin = new Binary(data);
+    if (V4_BINARY_PREFIX.every((byte, index) => byte === bin[index])) {
+      const json = parseTypedJSON(bin.slice(V4_BINARY_PREFIX.length), 1) as unknown as ITypedEventJSON;
+      if (json?.version !== EVENT_V4) throw new Error("Invalid V4 event binary version");
+      return Event.fromJson(json);
+    }
     if (bin.length < 32 + 42 + 4 + 2 + 4) {
       throw new Error("Invalid event binary: too short");
     }
@@ -284,29 +370,61 @@ export default class Event {
     return event;
   }
 
+  private static fromV4Json(data: ITypedEventJSON): Event {
+    if (!Number.isSafeInteger(data.networkId) || data.networkId < 0
+      || typeof data.mediaType !== "string"
+      || !Number.isSafeInteger(data.timestamp) || data.timestamp! <= 0
+      || !isHash(data.previous)
+      || typeof data.signerAddress !== "string" || !/^0x[0-9a-f]{40}$/i.test(data.signerAddress)) {
+      throw new Error("Invalid V4 event fields");
+    }
+    const hasData = hasOwn(data, "data");
+    if (hasData === hasOwn(data, "dataHash")) {
+      throw new Error("V4 events require exactly one of data or dataHash");
+    }
+
+    const event = new Event(new Binary(), data.mediaType, data.previous);
+    if (hasData) {
+      if (data.mediaType !== "application/json" || hasOwn(data, "payloadBytes")) {
+        throw new Error("Invalid typed event payload");
+      }
+      const typed = deriveTypedEventData(data.data!);
+      event.data = new Binary(JSON.stringify(typed.data));
+    } else {
+      if (!isHash(data.dataHash)) throw new Error("Invalid dataHash");
+      event.signedDataHash = data.dataHash.toLowerCase();
+      if (hasOwn(data, "payloadBytes")) {
+        if (typeof data.payloadBytes !== "string") throw new Error("Invalid payload bytes");
+        event.data = Binary.fromBase64(data.payloadBytes);
+      } else {
+        Reflect.deleteProperty(event, "data");
+      }
+    }
+    event.networkId = data.networkId;
+    return event;
+  }
+
   private static fromJson(data: IEventJSON): Event {
     try {
-      const event = new Event(
-        Binary.fromBase64(data.data),
-        data.mediaType,
-        data.previous
-      );
+      const version: number = data.version;
+      let event: Event;
+      if (data.version === EVENT_V4) {
+        event = Event.fromV4Json(data as ITypedEventJSON);
+      } else if (data.version === EVENT_CHAIN_V3) {
+        event = new Event(Binary.fromBase64(data.data), data.mediaType, data.previous);
+      } else {
+        throw new Error(`version ${version} not supported`);
+      }
       event.version = data.version;
       event.timestamp = data.timestamp;
       event.signerAddress = data.signerAddress;
-      event.signature = data.signature
-        ? Binary.fromHex(data.signature)
-        : undefined;
+      event.signature = data.signature ? Binary.fromHex(data.signature) : undefined;
       event._hash = data.hash ? Binary.fromHex(data.hash) : undefined;
 
       if (data.attachments) {
-        data.attachments.forEach((att) => {
-          event.addAttachment(
-            att.name,
-            Binary.fromBase64(att.data),
-            att.mediaType
-          );
-        });
+        for (const att of data.attachments) {
+          event.addAttachment(att.name, Binary.fromBase64(att.data), att.mediaType);
+        }
       }
 
       return event;

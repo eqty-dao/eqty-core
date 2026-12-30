@@ -67,6 +67,14 @@ chain.validate((address, domain, types, value, signature) =>
 );
 ```
 
+### Event payload signing
+
+New events use EIP-712 typed properties for supported JSON payloads. The signer and verifier derive the same schema from the event, including deterministic object field ordering. JSON names outside the EIP-712 identifier rules use a reversible escape. Null object fields are omitted from the stored typed payload.
+
+Call `event.signWith(signer, { payload: "hash" })` to sign the Keccak-256 hash of the original payload bytes. Unsupported JSON and other media types also use this path. Hash events can carry their original bytes for replay. A recipient can verify the signature without the bytes and use `verifyPayload()` to check the bytes when present.
+
+New events can be appended to existing chains. V3 signatures still verify against the original bytes and use the network from the chain.
+
 ### Messaging
 
 ```typescript
